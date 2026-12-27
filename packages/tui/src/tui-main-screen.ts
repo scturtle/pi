@@ -149,6 +149,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	private previousKittyImageIds = new Set<number>();
 	private previousWidth = 0;
 	private previousHeight = 0;
+	private minResizeHeight = Infinity;
 	private cursorRow = 0;
 	private hardwareCursorRow = 0;
 	private maxLinesRendered = 0;
@@ -191,6 +192,12 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		this.hardwareCursorRow = 0;
 		this.maxLinesRendered = 0;
 		this.previousViewportTop = 0;
+	}
+
+	protected override handleTerminalResize(): void {
+		// The keyboard can open and close before the next frame. The smaller height may have clipped rows.
+		this.minResizeHeight = Math.min(this.minResizeHeight, this.terminal.rows);
+		super.handleTerminalResize();
 	}
 
 	protected override beforeTerminalStop(options: TuiStopOptions): void {
@@ -353,9 +360,20 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		const width = this.terminal.columns;
 		const height = this.terminal.rows;
 		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;
-		const heightChanged = this.previousHeight !== 0 && this.previousHeight !== height;
-		const previousBufferLength = this.previousHeight > 0 ? this.previousViewportTop + this.previousHeight : height;
-		let prevViewportTop = heightChanged ? Math.max(0, previousBufferLength - height) : this.previousViewportTop;
+		const minHeight = Math.min(this.minResizeHeight, height);
+		this.minResizeHeight = Infinity;
+		const shrank = minHeight < this.previousHeight;
+		const heightChanged = this.previousHeight !== 0 && (this.previousHeight !== height || shrank);
+		const resizeAtCursor = heightChanged && !isTermuxSession();
+		let prevViewportTop = this.previousViewportTop;
+		if (resizeAtCursor) {
+			// A taller terminal may add blank rows below the cursor instead of pulling history back.
+			// Only count on rows that were visible before and still fit above the end of the frame.
+			prevViewportTop = Math.max(prevViewportTop, this.previousLines.length - minHeight);
+		} else if (heightChanged) {
+			// Termux preserves the buffer across software keyboard toggles.
+			prevViewportTop = Math.max(0, prevViewportTop + this.previousHeight - height);
+		}
 		let viewportTop = prevViewportTop;
 		let hardwareCursorRow = this.hardwareCursorRow;
 		const computeLineDiff = (targetRow: number): number => {
@@ -435,11 +453,22 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			return;
 		}
 
-		// Height changes normally need a full re-render to keep the visible viewport aligned,
-		// but Termux changes height when the software keyboard shows or hides.
-		// In that environment, a full redraw causes the entire history to replay on every toggle.
-		if (heightChanged && !isTermuxSession()) {
+		// The terminal has already resized. Relative movement is safe only if the old cursor
+		// survived the resize and the new cursor is reachable from it.
+		if (
+			resizeAtCursor &&
+			(!cursorPos || this.previousLines.length === 0 || this.hardwareCursorRow < prevViewportTop)
+		) {
 			logRedraw(`terminal height changed (${this.previousHeight} -> ${height})`);
+			fullRender(true);
+			return;
+		}
+
+		// A later cursor move can target a row still in scrollback. Overlays need the whole
+		// viewport aligned because their positions are relative to the screen, not the cursor.
+		const requiredRow = this.hasOverlayEntries ? newLines.length - height : cursorPos?.row;
+		if (requiredRow !== undefined && requiredRow < prevViewportTop && !isTermuxSession()) {
+			logRedraw(`required row above viewport (${requiredRow} < ${prevViewportTop})`);
 			fullRender(true);
 			return;
 		}
@@ -468,6 +497,13 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				}
 				lastChanged = i;
 			}
+		}
+		if (resizeAtCursor && shrank && this.hardwareCursorRow < this.previousLines.length - 1) {
+			// xterm can discard rows below the cursor on shrink. Start at the old cursor so CRLF
+			// scrolls those rows back into view, even if the cursor is now on the bottom row.
+			const repairFrom = Math.min(this.hardwareCursorRow, newLines.length - 1);
+			firstChanged = firstChanged === -1 ? repairFrom : Math.min(firstChanged, repairFrom);
+			lastChanged = maxLines - 1;
 		}
 		const appendedLines = newLines.length > this.previousLines.length;
 		if (firstChanged !== -1) {

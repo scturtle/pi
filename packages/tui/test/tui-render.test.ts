@@ -783,7 +783,7 @@ describe("TUI Kitty image cleanup", () => {
 });
 
 describe("TUI resize handling", () => {
-	it("triggers full re-render when terminal height changes", async () => {
+	it("redraws on height changes without a cursor anchor", async () => {
 		await withEnv({ TERMUX_VERSION: undefined }, async () => {
 			const terminal = new VirtualTerminal(40, 10);
 			const tui: TUI = new TuiMainScreen(terminal);
@@ -836,6 +836,138 @@ describe("TUI resize handling", () => {
 			assert.ok(viewport.join("\n").includes("Line 19"), "Latest content remains visible after resize");
 
 			tui.stop();
+		});
+	});
+
+	// #8421: xterm can drop rows below the cursor when a software keyboard opens.
+	it("restores the footer and keeps the IME at the text cursor when the keyboard toggles", async () => {
+		await withEnv({ TERMUX_VERSION: undefined }, async () => {
+			for (const showHardwareCursor of [false, true]) {
+				const terminal = new LoggingVirtualTerminal(40, 8);
+				const tui = new TuiMainScreen(terminal, showHardwareCursor);
+				const component = new TestComponent();
+				component.lines = ["a", "b", "c", `> 中文${CURSOR_MARKER}x`, "status", "footer"];
+				tui.addChild(component);
+				tui.start();
+				tui.renderNow();
+				await terminal.flush();
+				assert.deepStrictEqual(terminal.getCursorPosition(), { x: 6, y: 3 });
+				const initialRedraws = tui.fullRedraws;
+				terminal.clearWrites();
+
+				// Two resize events can land in one frame, leaving the final height unchanged.
+				for (const heights of [[4, 8], [4], [8], [5], [4], [8]]) {
+					for (const height of heights) terminal.resize(40, height);
+					tui.renderNow();
+					const viewport = await terminal.flushAndGetViewport();
+					const { x, y } = terminal.getCursorPosition();
+					assert.strictEqual(x, 6);
+					assert.deepStrictEqual(viewport.slice(y, y + 3), ["> 中文x", "status", "footer"]);
+					assert.deepStrictEqual(terminal.getScrollBuffer().filter(Boolean), [
+						"a",
+						"b",
+						"c",
+						"> 中文x",
+						"status",
+						"footer",
+					]);
+				}
+
+				assert.strictEqual(tui.fullRedraws, initialRedraws);
+				assert.ok(!terminal.getWrites().includes("\x1b[2J"));
+				assert.ok(!terminal.getWrites().includes("\x1b[3J"));
+				tui.stop();
+			}
+		});
+	});
+
+	it("uses the previous cursor row for the resize and the new marker for a multiline edit", async () => {
+		await withEnv({ TERMUX_VERSION: undefined }, async () => {
+			const terminal = new LoggingVirtualTerminal(40, 6);
+			const tui = new TuiMainScreen(terminal);
+			const component = new TestComponent();
+			tui.addChild(component);
+			const history = Array.from({ length: 30 }, (_, i) => `Line ${i}`);
+			component.lines = [...history, `> a${CURSOR_MARKER}`, "b", "status", "footer"];
+			tui.renderNow();
+			await terminal.flush();
+			const initialRedraws = tui.fullRedraws;
+			terminal.clearWrites();
+
+			terminal.resize(40, 4);
+			component.lines = [...history, "> a", `bc${CURSOR_MARKER}`, "status", "footer"];
+			tui.renderNow();
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), ["> a", "bc", "status", "footer"]);
+			assert.deepStrictEqual(terminal.getCursorPosition(), { x: 2, y: 1 });
+
+			component.lines = [...history, "> a", `b${CURSOR_MARKER}c`, "updated", "footer"];
+			tui.renderNow();
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), ["> a", "bc", "updated", "footer"]);
+			assert.deepStrictEqual(terminal.getCursorPosition(), { x: 1, y: 1 });
+			assert.strictEqual(tui.fullRedraws, initialRedraws);
+			assert.ok(!terminal.getWrites().includes("Line "));
+		});
+	});
+
+	it("redraws if the old input row no longer fits in the resized viewport", async () => {
+		await withEnv({ TERMUX_VERSION: undefined }, async () => {
+			const terminal = new VirtualTerminal(40, 6);
+			const tui = new TuiMainScreen(terminal);
+			const component = new TestComponent();
+			tui.addChild(component);
+			component.lines = ["a", "b", `> ${CURSOR_MARKER}first`, "second", "status", "footer"];
+			tui.renderNow();
+			await terminal.flush();
+			const initialRedraws = tui.fullRedraws;
+
+			terminal.resize(40, 3);
+			component.lines = ["a", "b", "> first", `sec${CURSOR_MARKER}ond`, "status", "footer"];
+			tui.renderNow();
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), ["second", "status", "footer"]);
+			assert.deepStrictEqual(terminal.getCursorPosition(), { x: 3, y: 0 });
+			assert.strictEqual(tui.fullRedraws, initialRedraws + 1);
+		});
+	});
+
+	it("does not move the input cursor into scrollback after the terminal grows", async () => {
+		await withEnv({ TERMUX_VERSION: undefined }, async () => {
+			const terminal = new VirtualTerminal(40, 3);
+			const tui = new TuiMainScreen(terminal);
+			const component = new TestComponent();
+			tui.addChild(component);
+			component.lines = ["first", `sec${CURSOR_MARKER}ond`, "status", "footer"];
+			tui.renderNow();
+			await terminal.flush();
+
+			// xterm adds blank rows below the footer instead of bringing "first" back.
+			terminal.resize(40, 5);
+			tui.renderNow();
+			await terminal.flush();
+			component.lines = [`fi${CURSOR_MARKER}rst`, "second", "status", "footer"];
+			tui.renderNow();
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), ["first", "second", "status", "footer", ""]);
+			assert.deepStrictEqual(terminal.getCursorPosition(), { x: 2, y: 0 });
+		});
+	});
+
+	it("keeps screen-relative overlays at the bottom when the terminal grows", async () => {
+		await withEnv({ TERMUX_VERSION: undefined }, async () => {
+			const terminal = new VirtualTerminal(40, 3);
+			const tui = new TuiMainScreen(terminal);
+			const component = new TestComponent();
+			tui.addChild(component);
+			component.lines = ["a", "b", "c", `> ${CURSOR_MARKER}`, "status", "footer"];
+			const overlay = new TestComponent();
+			overlay.lines = ["bottom"];
+			tui.showOverlay(overlay, { anchor: "bottom-left", width: 6, nonCapturing: true });
+			tui.renderNow();
+			await terminal.flush();
+
+			terminal.resize(40, 5);
+			tui.renderNow();
+			const viewport = await terminal.flushAndGetViewport();
+			assert.strictEqual(viewport.at(-1)?.trim(), "bottom");
+			assert.deepStrictEqual(terminal.getCursorPosition(), { x: 2, y: 2 });
 		});
 	});
 
